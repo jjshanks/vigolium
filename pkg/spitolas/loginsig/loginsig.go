@@ -30,6 +30,14 @@ var loginIDPHosts = []string{
 	// wall. The host is the gate, not the protected app, so any path on it is
 	// an authentication page.
 	"cloudflareaccess.com",
+	// Modern auth-as-a-service providers. An app fronted by one of these
+	// redirects the browser to the provider's own host to authenticate, so the
+	// landing is a login wall rather than the app having relocated. Bare
+	// registrable domains, since the suffix match above covers the per-tenant
+	// and per-environment subdomains each provider issues (test./api.stytch.com,
+	// <tenant>.frontegg.com, <business>.kinde.com, <slug>.clerk.accounts.dev).
+	"clerk.accounts.dev", "clerk.com", "descope.com", "frontegg.com",
+	"kinde.com", "stytch.com", "workos.com",
 }
 
 // loginPathMarkers are substrings of an authentication URL's path/query.
@@ -39,6 +47,12 @@ var loginPathMarkers = []string{
 	"response_type=code", "response_type=token",
 	// Cloudflare Access portal endpoints (login / verify-code / callback).
 	"/cdn-cgi/access/",
+	// Stytch-style OAuth start endpoints, which name the provider rather than
+	// the grant and so miss every "/oauth/authorize" marker above:
+	// /v1/public/oauth/google/start and /v1/b2b/public/oauth/google/start.
+	// Kept to the "/public/oauth/" pair so it cannot fire on an ordinary app
+	// path the way a bare "/oauth/" would.
+	"/public/oauth/",
 }
 
 // LooksLikeLoginURL reports whether u points at an authentication endpoint,

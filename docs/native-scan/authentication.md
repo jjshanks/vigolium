@@ -382,6 +382,107 @@ vigolium scan https://app.com \
 | Discovery / Spidering | Primary session only (controlled by `use_in_discovery`) |
 | DynamicAssessment | Primary session for main scanning; compare sessions for IDOR/BOLA replay (controlled by `compare_enabled`) |
 
+## Apps behind a third-party identity provider (SSO/OAuth)
+
+Vigolium cannot complete a browser OAuth consent screen, and it is not meant to.
+Two deliberate limits are in play:
+
+- **Scripted `login:` flows are plain `net/http`.** The login executor
+  (`pkg/authentication/login.go`) builds an `http.Request` and sends it — there is
+  no JavaScript engine, no PKCE challenge, no `state`/`nonce` round-trip, and no
+  redirect-chain consent handling. It works for a first-party
+  `POST /api/auth/login` that returns a token or sets a cookie. It does not work
+  for a hosted IdP's authorization endpoint.
+- **The browser spider refuses to enter credentials at an off-host form.**
+  `loginActionInScope` (`pkg/spitolas/internal/crawler/login_creds.go`) only
+  submits a login form whose `action` targets the page host, the configured
+  target, or an adopted host. A form that posts to an external IdP is skipped on
+  purpose — typing credentials into a third party's login page is not something a
+  scanner should do on its own.
+
+So when the start URL bounces off-host to an IdP, the crawler classifies the
+landing as a login wall, stays in scope, and tells you to supply authentication
+instead of spidering the provider's infrastructure.
+
+### The supported approach
+
+Obtain a session **out-of-band** — with a direct API call to the IdP, or by
+copying one from a logged-in browser — and hand it to vigolium as static
+credentials via `--auth` or a session file's `headers:` map. Everything after that
+is a normal authenticated scan.
+
+```bash
+vigolium scan https://app.example.com --auth "user:Cookie:session_token=<token>"
+```
+
+### Worked example: Stytch
+
+Stytch's own guidance for end-to-end test harnesses is to authenticate with
+**password auth** rather than to automate an OAuth flow. Create a dedicated test
+user in the project, then exchange its credentials for a session server-side:
+
+```bash
+curl -s -u "$STYTCH_PROJECT_ID:$STYTCH_SECRET" \
+  -X POST https://test.stytch.com/v1/passwords/authenticate \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "email": "scanner@example.com",
+        "password": "'"$STYTCH_TEST_PASSWORD"'",
+        "session_duration_minutes": 480
+      }'
+```
+
+The response carries both a `session_token` (opaque) and a `session_jwt`. Feed one
+of them to the scan the way your app expects it — as a cookie, or as a bearer
+token:
+
+```bash
+vigolium scan https://app.example.com \
+  --auth "user:Cookie:stytch_session=<session_token>"
+```
+
+Two gotchas that bite in practice:
+
+- **Omitting `session_duration_minutes` returns HTTP 200 with no session.** Stytch
+  treats the call as a credential check rather than a session mint, so you get a
+  success response with empty session fields. Nothing errors — the scan just runs
+  unauthenticated and looks like vigolium mishandled the credentials. Always pass
+  the duration explicitly.
+- **Prefer the opaque `session_token` over `session_jwt` for a long scan.** The JWT
+  is short-lived by design and will expire mid-run; the opaque token lives for the
+  `session_duration_minutes` you asked for. Vigolium has no token refresh (see the
+  note in [Field Reference](#field-reference)), so ask for a duration that outlasts
+  the scan.
+
+**Exclude the IdP's session endpoints from the scan.** A scanner fuzzing
+`/v1/sessions/revoke` (or the app's own logout route) will log itself out partway
+through and every later request will come back unauthenticated:
+
+```bash
+vigolium scope set path.exclude "*/logout*,*/sessions/revoke*"
+```
+
+Patterns are globs matched against the whole request path (`matchGlob` in
+`internal/config/scope_matcher.go`), and excludes are evaluated before includes.
+
+### The same shape applies elsewhere
+
+Auth0, Okta, WorkOS, Descope, Frontegg, Clerk, Kinde and friends all work the
+same way: use the provider's server-side API (a management/test-credential grant,
+a resource-owner password grant, or a client-credentials token) to mint a session
+outside the scan, then inject it as a header. Vigolium never needs to see the
+consent screen.
+
+### Limitation: cookies only, no localStorage
+
+Session credentials reach the browser spider as **cookies plus request headers** —
+`InitialCookies` and `ExtraHeaders` in the spider config. There is no way to seed
+`localStorage` or `sessionStorage`. An SPA that reads its access token out of
+`localStorage` on boot will therefore render its unauthenticated shell during the
+spidering phase even when the cookies and headers you supplied are correct. The
+HTTP-level phases (dynamic assessment) still scan authenticated, because they send
+the headers directly; only the browser crawl is affected.
+
 ## Session Strategy Configuration
 
 Session behavior is configured under `scanning_strategy.session` in `vigolium-configs.yaml` (see `public/vigolium-configs.example.yaml` for the full annotated example).
@@ -408,21 +509,12 @@ scanning_strategy:
     # Default: true
     compare_enabled: true
 
-    # Re-execute login flows at this interval to refresh expiring tokens.
-    # Format: Go duration string (e.g. "15m", "1h", "30m").
-    # Default: "" (disabled — login once at scan start)
+    # NOT IMPLEMENTED — accepted by the config parser, never read by the
+    # scanner. The three keys below are reserved for a planned re-auth
+    # feature; setting them today has no effect. See the note under the
+    # field reference.
     reauth_interval: ""
-
-    # Trigger reactive re-authentication when the primary session receives
-    # one of these HTTP status codes. The login flow is re-executed immediately
-    # and the failed request is retried.
-    # Default: [] (disabled)
     reauth_on_status: []
-
-    # URL to GET after login to verify that extracted credentials work.
-    # The scanner checks for a 2xx response before proceeding.
-    # Can be a relative path (resolved against the target) or absolute URL.
-    # Default: "" (disabled)
     validate_url: ""
 ```
 
@@ -433,9 +525,18 @@ scanning_strategy:
 | `session_dir` | string | `~/.vigolium/sessions/` | Directory for session file lookup. `--auth-file myapp` (bare name) resolves to `<session_dir>/myapp.yaml` (tries `.yaml`, `.yml`, `.json` in order). Supports `~` expansion. |
 | `use_in_discovery` | bool | `true` | When `true`, the primary session's headers are injected into the requester used for discovery and spidering. When `false`, those phases run unauthenticated — useful for mapping the public attack surface first, then scanning authenticated. |
 | `compare_enabled` | bool | `true` | When `true`, compare sessions are created and the `authz-compare` module is activated for IDOR/BOLA testing. When `false`, compare sessions are ignored even if defined — handy when you only need authenticated scanning without authorization comparison. |
-| `reauth_interval` | duration | `""` (disabled) | Go duration string (e.g. `"15m"`, `"1h"`). When set, login flows are re-executed at this interval to refresh tokens that expire mid-scan. |
-| `reauth_on_status` | []int | `[]` (disabled) | HTTP status codes that trigger reactive re-authentication. When the primary session receives one of these codes, its login flow is re-executed immediately and the request is retried. |
-| `validate_url` | string | `""` (disabled) | Relative or absolute URL to GET after login. The scanner checks for a 2xx response to confirm credentials are working before proceeding. Catches bad credentials early. |
+| `reauth_interval` | duration | `""` | **Not implemented.** Reserved for periodic re-execution of login flows. |
+| `reauth_on_status` | []int | `[]` | **Not implemented.** Reserved for reactive re-authentication on a mid-scan 401/403. |
+| `validate_url` | string | `""` | **Not implemented.** Reserved for a post-login credential-validation request. |
+
+> **`reauth_interval`, `reauth_on_status` and `validate_url` are not implemented.**
+> They are declared on `SessionStrategyConfig` (`internal/config/scanning_strategy.go`)
+> and are accepted by the config parser without error, but nothing in the scanner
+> reads them. Sessions log in exactly once, at scan start; there is no periodic
+> refresh, no re-login on a mid-scan 401/403, and no post-login validation request.
+> Do not build a scan strategy around them. For a session that expires mid-scan,
+> mint a long-lived token out-of-band and supply it as a static header (see
+> [Apps behind a third-party identity provider](#apps-behind-a-third-party-identity-provider-ssooauth)).
 
 ### Session Directory Resolution
 
@@ -480,17 +581,13 @@ scanning_strategy:
 
 Useful when you only need to scan behind a login wall but don't have multiple user roles to compare. The primary session's credentials are applied to all phases, but no compare requesters are created and the `authz-compare` module stays inactive.
 
-**Long-running scan with token refresh:**
+**Long-running scan with token refresh — not available:**
 
-```yaml
-scanning_strategy:
-  session:
-    reauth_interval: "30m"
-    reauth_on_status: [401, 403]
-    validate_url: "/api/whoami"
-```
-
-Re-executes login flows every 30 minutes proactively, and also reactively when a 401 or 403 is received. The `validate_url` confirms credentials work after each login before resuming scanning.
+There is no built-in token refresh. `reauth_interval`, `reauth_on_status` and
+`validate_url` are declared in config but unread by the scanner (see the note in
+[Field Reference](#field-reference)). For a scan that outlives its session, request
+a token with a lifetime longer than the scan and pass it as a static header, or
+split the run into shorter scans with a freshly minted session each.
 
 **Team shared sessions directory:**
 
