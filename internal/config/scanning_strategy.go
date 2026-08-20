@@ -80,15 +80,24 @@ type SessionStrategyConfig struct {
 	// ReauthInterval re-executes login flows at this interval to refresh
 	// expiring tokens. Zero or empty means login once at scan start.
 	// Accepts Go duration strings (e.g. "15m", "1h").
+	//
+	// NOT IMPLEMENTED: parsed from config but never read by the scanner. Setting
+	// it has no effect — sessions still log in once, at scan start.
 	ReauthInterval string `yaml:"reauth_interval"`
 
 	// ReauthOnStatus triggers re-authentication when the primary session
 	// receives one of these HTTP status codes mid-scan. Common values: [401, 403].
+	//
+	// NOT IMPLEMENTED: parsed from config but never read by the scanner. Setting
+	// it has no effect — a mid-scan 401/403 does not trigger a re-login.
 	ReauthOnStatus []int `yaml:"reauth_on_status"`
 
 	// ValidateURL is a relative or absolute URL to GET after login to confirm
 	// that extracted credentials are working. The scanner checks for a 2xx
 	// response before proceeding. Empty means no validation.
+	//
+	// NOT IMPLEMENTED: parsed from config but never read by the scanner. Setting
+	// it has no effect — no post-login validation request is sent.
 	ValidateURL string `yaml:"validate_url"`
 }
 
